@@ -60,7 +60,7 @@ namespace V380Decoder.src
         static byte[] ToLE32(System.Numerics.BigInteger v)
         {
             var outp = new byte[32];
-            var tmp = v & (P);
+            var tmp = v;   // v is already reduced mod P; do NOT bitwise-mask with P (P has zero bits!)
             for (int i = 0; i < 32; i++) { outp[i] = (byte)(tmp & 0xff); tmp >>= 8; }
             return outp;
         }
