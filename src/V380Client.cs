@@ -33,6 +33,9 @@ namespace V380Decoder.src
         private readonly int streamQuality;
         private uint authTicket, sessionId;
         private ushort deviceVersion, communicationVersion;
+        // v31 "MQ" key exchange (IotCrypto): shared secret from X25519(seed, pubkC)
+        private byte[] iotSeed = Array.Empty<byte>(), iotPub = Array.Empty<byte>(), iotSKey = Array.Empty<byte>();
+        private uint iotSid;
         private int frameWidth = 1280;
         private int frameheight = 720;
         private byte[] aesKey = new byte[16];
@@ -488,6 +491,10 @@ namespace V380Decoder.src
                 Console.Error.WriteLine($"[LIVE] server ack: cmd={ReadUInt32LE(srv, 0)} [{BitConverter.ToString(srv)}]");
             SendCmd364(2);
             Console.Error.WriteLine("[LIVE] login complete, expecting records");
+
+            // ---- v31: in-band IOT key exchange + live-start (needed for video to decrypt)
+            if (!IotExchangeAndLiveStart())
+                Console.Error.WriteLine("[IOT] exchange/live-start failed - records will stay opaque");
             return true;
         }
 
@@ -499,6 +506,118 @@ namespace V380Decoder.src
             WriteUInt16LE(cmd364, 6, 200);
             WriteUInt32LE(cmd364, 12, serverEpoch);
             if (liveStream != null) SendData(liveStream, cmd364);
+        }
+
+        // ------------------------------------------------------------------
+        // v31 in-band IOT layer (TR JSON), see IotCrypto.cs header for framing.
+        // ------------------------------------------------------------------
+
+        /// <summary>Reads one TR response with a fresh deadline; returns null on timeout/garbage.</summary>
+        IotCrypto.TrResponse ReceiveTrResponse(int timeoutSec)
+        {
+            var s = liveStream;
+            if (s == null) return null;
+            var deadline = DateTime.Now.AddSeconds(timeoutSec);
+            while (DateTime.Now < deadline)
+            {
+                if (!s.DataAvailable) { Thread.Sleep(20); continue; }
+                var leading = new byte[64];
+                int n = s.Read(leading, 0, leading.Length);
+                if (n <= 0) return null;
+                var trimmed = new byte[n]; Array.Copy(leading, trimmed, n);
+                var resp = IotCrypto.ParseTrResponse(trimmed, need =>
+                {
+                    var buf = new byte[need];
+                    int got = ReadExactWithDeadline(s, buf, 0, need, deadline);
+                    if (got < need) return null;
+                    return buf;
+                });
+                if (resp != null) return resp;
+                Console.Error.WriteLine($"[IOT] stray/unknown data ({n}B): {BitConverter.ToString(trimmed, 0, Math.Min(32, n))}");
+            }
+            return null;
+        }
+
+        int ReadExactWithDeadline(NetworkStream s, byte[] buf, int off, int cnt, DateTime deadline)
+        {
+            int tot = 0;
+            while (tot < cnt && DateTime.Now < deadline)
+            {
+                if (!s.DataAvailable) { Thread.Sleep(10); continue; }
+                int n = s.Read(buf, off + tot, cnt - tot);
+                if (n <= 0) break;
+                tot += n;
+            }
+            return tot;
+        }
+
+        bool IotExchangeAndLiveStart()
+        {
+            if (!IotCrypto.SelfTest())
+            {
+                Console.Error.WriteLine("[IOT] X25519 self-test FAILED - not attempting exchange");
+                return false;
+            }
+            try
+            {
+                iotSeed = IotCrypto.MakeSeed();
+                iotPub = IotCrypto.PubFromSeed(iotSeed);
+                string uuid = Guid.NewGuid().ToString();
+                int randId = Random.Shared.Next(1 << 30) + 10;
+
+                var json = IotCrypto.BuildJson(IotCrypto.MethodTaskExchange, 1, randId, IotCrypto.ExchangeParams(uuid, iotPub));
+                var req = IotCrypto.BuildTrRequest(isMr: true, IotCrypto.MethodTaskExchange, 1, 0, 0, 0, randId, json);
+                Console.Error.WriteLine($"[IOT] key exchange: uuid={uuid} pub={IotCrypto.Hex(iotPub)} cS={Convert.ToBase64String(IotCrypto.Sha256(iotPub))}");
+                if (!SendData(liveStream, req)) return false;
+
+                var resp = ReceiveTrResponse(8);
+                if (resp == null)
+                {
+                    Console.Error.WriteLine("[IOT] no/invalid TR response to key exchange");
+                    return false;
+                }
+                string js = Encoding.UTF8.GetString(resp.JsonBytes);
+                Console.Error.WriteLine($"[IOT] exchange resp (mr={resp.IsMr}, secure={resp.SecureType}): {js}");
+                int code = 0; string pubkC = null; int sid = -1, exp = 0;
+                try
+                {
+                    code = resp.Json.RootElement.GetProperty("result").GetProperty("code").GetInt32();
+                    var data = resp.Json.RootElement.GetProperty("data");
+                    pubkC = data.GetProperty("pubkC").GetString();
+                    sid = data.GetProperty("sid").GetInt32();
+                    exp = data.TryGetProperty("exp", out var e) ? e.GetInt32() : 0;
+                }
+                catch (Exception ex) { Console.Error.WriteLine($"[IOT] resp json parse error: {ex.Message}"); return false; }
+                if (code != 1000 || string.IsNullOrEmpty(pubkC))
+                {
+                    Console.Error.WriteLine($"[IOT] exchange rejected: code={code}");
+                    return false;
+                }
+                byte[] peerPub = Convert.FromBase64String(pubkC);
+                iotSKey = IotCrypto.SharedFromSeedAndPub(iotSeed, peerPub);
+                iotSid = (uint)sid;
+                Console.Error.WriteLine($"[IOT] KEY EXCHANGE OK sid={sid} exp={exp} sKey={IotCrypto.Hex(iotSKey)} " +
+                    $"key={IotCrypto.Hex(iotSKey, 16)} iv={IotCrypto.Hex(iotSKey.Skip(16).ToArray())}");
+
+                // live-start: {"up":{"quality":..,"video":1,"audio":1,"IDRreq":1}}
+                int quality = streamQuality > 0 ? 1 : 0;
+                int randId2 = Random.Shared.Next(1 << 30) + 10;
+                var json2 = IotCrypto.BuildJson(IotCrypto.MethodLiveCtrlRequest, 1, randId2, IotCrypto.LiveStartParams(quality, 1, -1));
+                var req2 = IotCrypto.BuildTrRequest(isMr: true, IotCrypto.MethodLiveCtrlRequest, 1, 0, 0, 0, randId2, json2);
+                Console.Error.WriteLine($"[IOT] live-start (quality={(quality == 1 ? "HD" : "SD")}): {json2}");
+                if (!SendData(liveStream, req2)) return false;
+                var resp2 = ReceiveTrResponse(8);
+                if (resp2 != null)
+                    Console.Error.WriteLine($"[IOT] live-start resp: {Encoding.UTF8.GetString(resp2.JsonBytes)}");
+                else
+                    Console.Error.WriteLine("[IOT] no TR response to live-start (may be OK - records may follow directly)");
+                return true;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[IOT] exception: {ex.Message}");
+                return false;
+            }
         }
 
         void ReceiveLiveFrames(RtspServer rtsp, CancellationToken ct)
@@ -549,6 +668,27 @@ namespace V380Decoder.src
                     dump?.Write(payload, 0, payload.Length);
                     if (recCount <= 12 || recCount % 200 == 0)
                         Console.Error.WriteLine($"[RECV-LIVE] rec#{recCount} type={type} seq={seq} flag={flag} len={len} head={BitConverter.ToString(payload, 0, Math.Min(16, payload.Length))}");
+
+                    // periodic decrypt probe once we own a session key
+                    if (iotSKey.Length == 32 && (recCount <= 8 || recCount % 100 == 0))
+                    {
+                        var probeKey = iotSKey.Take(16).ToArray();
+                        var probeIv = iotSKey.Skip(16).Take(16).ToArray();
+                        foreach (var (name, off) in new[] { ("hdr32", 32), ("hdr8", 8), ("hdr24", 24), ("raw0", 0) })
+                        {
+                            int avail = payload.Length - off;
+                            if (avail < 64) continue;
+                            int take = avail - avail % 16;
+                            byte[] dec;
+                            try { dec = IotCrypto.Aes128CbcDecrypt(probeKey, probeIv, payload.Skip(off).Take(take).ToArray()); }
+                            catch { continue; }
+                            int sc = CountH264StartCodes(dec);
+                            if (sc > 0)
+                                Console.Error.WriteLine($"[RECV-LIVE] DECRYPT HIT {name}: {sc} H.264 start codes in {take}B (CBC iv-reset)!!!");
+                            else if (recCount <= 4)
+                                Console.Error.WriteLine($"[RECV-LIVE] decrypt probe {name}: 0 start codes ({take}B)");
+                        }
+                    }
 
                     if (type == 0x16 || type == 0x1A)
                     {
@@ -691,6 +831,14 @@ namespace V380Decoder.src
 
         /// Reads a V380 record header (7f type seq flag len32), byte-syncing on 0x7f.
         /// Returns total header bytes consumed (always 8), 0 on stream end/timeout.
+        int CountH264StartCodes(byte[] b)
+        {
+            int n = 0;
+            for (int i = 0; i + 3 < b.Length; i++)
+                if (b[i] == 0 && b[i + 1] == 0 && b[i + 2] == 0 && b[i + 3] == 1) n++;
+            return n;
+        }
+
         int SyncAndReadHeader(NetworkStream s, out uint type, out ushort seq, out uint flag, out uint len)
         {
             type = 0; seq = 0; flag = 0; len = 0;
