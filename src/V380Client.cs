@@ -603,8 +603,21 @@ namespace V380Decoder.src
                 int quality = streamQuality > 0 ? 1 : 0;
                 int randId2 = Random.Shared.Next(1 << 30) + 10;
                 var json2 = IotCrypto.BuildJson(IotCrypto.MethodLiveCtrlRequest, 1, randId2, IotCrypto.LiveStartParams(quality, 1, -1));
-                var req2 = IotCrypto.BuildTrRequest(isMr: true, IotCrypto.MethodLiveCtrlRequest, 1, 0, 0, 0, randId2, json2);
-                Console.Error.WriteLine($"[IOT] live-start (quality={(quality == 1 ? "HD" : "SD")}): {json2}");
+                // native initIotcReq receives (key, iv) and int args (1, 2) => live-start is
+                // likely sent encrypted (secureType=2 = AES-128-CBC, zeros padding).
+                // Plain first (V380_IOT_ENCRYPT_LIVESTART unset); set it to 1 to encrypt.
+                bool encLive = Environment.GetEnvironmentVariable("V380_IOT_ENCRYPT_LIVESTART") == "1" && iotSKey.Length == 32;
+                byte[] jsonBytes2 = Encoding.UTF8.GetBytes(json2);
+                byte secureType2 = 0;
+                if (encLive)
+                {
+                    var key16 = iotSKey.Take(16).ToArray();
+                    var iv16 = iotSKey.Skip(16).Take(16).ToArray();
+                    jsonBytes2 = IotCrypto.Aes128CbcEncryptZeros(key16, iv16, jsonBytes2);
+                    secureType2 = 2;
+                }
+                var req2 = IotCrypto.BuildTrRequestRaw(isMr: true, IotCrypto.MethodLiveCtrlRequest, 1, secureType2, 0, 0, randId2, jsonBytes2);
+                Console.Error.WriteLine($"[IOT] live-start (quality={(quality == 1 ? "HD" : "SD")}, enc={secureType2}): {json2}");
                 if (!SendData(liveStream, req2)) return false;
                 var resp2 = ReceiveTrResponse(8);
                 if (resp2 != null)

@@ -144,8 +144,11 @@ namespace V380Decoder.src
 
         public static byte[] BuildTrRequest(bool isMr, int methodId, int chn, byte secureType,
                                             byte sessionId, byte magicNum, int randId, string json)
+            => BuildTrRequestRaw(isMr, methodId, chn, secureType, sessionId, magicNum, randId, Encoding.UTF8.GetBytes(json));
+
+        public static byte[] BuildTrRequestRaw(bool isMr, int methodId, int chn, byte secureType,
+                                               byte sessionId, byte magicNum, int randId, byte[] jsonBytes)
         {
-            var jsonBytes = Encoding.UTF8.GetBytes(json);
             int trOff = isMr ? 64 : 0;
             var buf = new byte[trOff + 16 + jsonBytes.Length];
             if (isMr)
@@ -257,6 +260,21 @@ namespace V380Decoder.src
             aes.Key = key16; aes.Mode = CipherMode.ECB; aes.Padding = PaddingMode.None;
             using var dec = aes.CreateDecryptor();
             return dec.TransformFinalBlock(data, 0, data.Length);
+        }
+
+        public static byte[] Aes128CbcEncryptZeros(byte[] key16, byte[] iv16, byte[] data)
+        {
+            int pad = (16 - data.Length % 16) % 16;
+            if (pad != 0)
+            {
+                var padded = new byte[data.Length + pad];
+                Array.Copy(data, padded, data.Length);
+                data = padded;
+            }
+            using var aes = Aes.Create();
+            aes.Key = key16; aes.IV = iv16; aes.Mode = CipherMode.CBC; aes.Padding = PaddingMode.None;
+            using var enc = aes.CreateEncryptor();
+            return enc.TransformFinalBlock(data, 0, data.Length);
         }
 
         public static string Hex(byte[] b, int max = int.MaxValue)
