@@ -1,4 +1,5 @@
 using System.IO;
+using System.Net;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Text;
@@ -25,6 +26,8 @@ namespace V380Decoder.src
         private List<string> relayCandidates = new();
         private int relayIdx;
         private string CurrentRelay => relayCandidates.Count == 0 ? ip : relayCandidates[Math.Abs(relayIdx) % relayCandidates.Count];
+        /// <summary>Media connections (361/363/301) prefer the camera's own relay from the auth response.</summary>
+        private string MediaRelay => mediaRelayOverride ?? CurrentRelay;
         private readonly int port;
         private readonly uint deviceId;
         private readonly string username, password;
@@ -33,6 +36,11 @@ namespace V380Decoder.src
         private readonly int streamQuality;
         private uint authTicket, sessionId;
         private ushort deviceVersion, communicationVersion;
+        // Relay named in the auth response (isDomainExists/domain) - the relay the
+        // camera is actually attached to. Media (361/363/301) must target THIS,
+        // not the dispatch relay that happened to answer the auth.
+        private string mediaRelayOverride;
+        private int mediaRelayFailures;
         // v31 "MQ" key exchange (IotCrypto): shared secret from X25519(seed, pubkC)
         private byte[] iotSeed = Array.Empty<byte>(), iotPub = Array.Empty<byte>(), iotSKey = Array.Empty<byte>();
         private uint iotSid;
@@ -246,6 +254,14 @@ namespace V380Decoder.src
                 deviceVersion = version;
                 sessionId = session;
                 authTicket = ticket;
+                if (isDomainExists != 0 && !string.IsNullOrEmpty(domain) &&
+                    (Uri.CheckHostName(domain) != UriHostNameType.Unknown || IPAddress.TryParse(domain, out _)))
+                {
+                    if (mediaRelayOverride != domain)
+                        Console.Error.WriteLine($"[AUTH] media relay override <- {domain} (from auth resp)");
+                    mediaRelayOverride = domain;
+                    mediaRelayFailures = 0;
+                }
 
                 Console.Error.WriteLine($"[AUTH] success ticket={authTicket} deviceVersion={deviceVersion}");
                 authStream.Close(); authClient.Close();
@@ -317,6 +333,16 @@ namespace V380Decoder.src
                 }
                 if (!LiveLogin())
                 {
+                    mediaRelayFailures++;
+                    if (mediaRelayOverride != null && mediaRelayFailures >= 4)
+                    {
+                        Console.Error.WriteLine($"[MODERN] media relay {mediaRelayOverride} unreachable x4 - clearing override");
+                        mediaRelayOverride = null;
+                        mediaRelayFailures = 0;
+                        RotateRelay();
+                        Thread.Sleep(3000);
+                        return;
+                    }
                     Console.Error.WriteLine("[MODERN] live login failed - trying bulk 301 channel on same relay");
                     CloseModern();
                     // Windows client proved SD video flows on the 301/401 bulk channel
@@ -365,7 +391,7 @@ namespace V380Decoder.src
         {
             firstPongDone.Reset();
             controlClient = new TcpClient { NoDelay = true, ReceiveBufferSize = 0x8000 };
-            var r = controlClient.BeginConnect(CurrentRelay, port, null, null);
+            var r = controlClient.BeginConnect(MediaRelay, port, null, null);
             if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
             {
                 Console.Error.WriteLine("[CTRL] connect timeout");
@@ -376,8 +402,7 @@ namespace V380Decoder.src
             controlStream = controlClient.GetStream();
 
             var cmd361 = new byte[256];
-            BuildCloudLogin(cmd361, 361, 1012, withDateTime: false);
-            // App registers validity: start = today, expiry = today 23:59:59
+            BuildCloudLogin(cmd361, 361, 1012, withDateTime: false);            // App registers validity: start = today, expiry = today 23:59:59
             // (LE16 fields: y@72 m@74 d@76, y@90 m@92 d@94 h@96 min@98 s@100)
             var now = DateTime.Now;
             WriteUInt16LE(cmd361, 72, (ushort)now.Year);
@@ -444,7 +469,7 @@ namespace V380Decoder.src
                 Console.Error.WriteLine("[LIVE] first pong cycle done, opening live channel");
 
             liveClient = new TcpClient { NoDelay = true, ReceiveBufferSize = 0x8000 };
-            var r = liveClient.BeginConnect(CurrentRelay, port, null, null);
+            var r = liveClient.BeginConnect(MediaRelay, port, null, null);
             if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
             {
                 Console.Error.WriteLine("[LIVE] connect timeout");
@@ -949,7 +974,7 @@ namespace V380Decoder.src
                 NoDelay = true,
                 ReceiveBufferSize = 0x8000
             };
-            var r = streamClient.BeginConnect(CurrentRelay, port, null, null);
+            var r = streamClient.BeginConnect(MediaRelay, port, null, null);
             if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
             {
                 Console.Error.WriteLine("[STREAM] failed connecting to socket. retrying...");
