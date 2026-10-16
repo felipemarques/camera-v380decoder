@@ -254,11 +254,15 @@ namespace V380Decoder.src
                 deviceVersion = version;
                 sessionId = session;
                 authTicket = ticket;
-                if (isDomainExists != 0 && !string.IsNullOrEmpty(domain) &&
-                    (Uri.CheckHostName(domain) != UriHostNameType.Unknown || IPAddress.TryParse(domain, out _)))
+                // The camera's home media relay is named in EVERY auth response
+                // (observed 2026-10-15: domain=130.94.27.201 with isDomainExists=0,
+                // while dispatch-list relays answer resp463=2002 "not here").
+                // Trust the field whenever it carries a plausible address.
+                if (!string.IsNullOrEmpty(domain) && domain != "0.0.0.0" && domain != "255.255.255.255" &&
+                    (IPAddress.TryParse(domain, out _) || Uri.CheckHostName(domain) != UriHostNameType.Unknown))
                 {
                     if (mediaRelayOverride != domain)
-                        Console.Error.WriteLine($"[AUTH] media relay override <- {domain} (from auth resp)");
+                        Console.Error.WriteLine($"[AUTH] media relay override <- {domain} (from auth resp, isDomainExists={isDomainExists})");
                     mediaRelayOverride = domain;
                     mediaRelayFailures = 0;
                 }
