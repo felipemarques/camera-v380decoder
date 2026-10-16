@@ -41,6 +41,9 @@ namespace V380Decoder.src
         // not the dispatch relay that happened to answer the auth.
         private string mediaRelayOverride;
         private int mediaRelayFailures;
+        /// <summary>The relay that issued the current auth ticket - Windows capture
+        /// shows auth+media on the SAME relay works (§9d), tickets may be cluster-scoped.</summary>
+        private string authRelayUsed;
         // v31 "MQ" key exchange (IotCrypto): shared secret from X25519(seed, pubkC)
         private byte[] iotSeed = Array.Empty<byte>(), iotPub = Array.Empty<byte>(), iotSKey = Array.Empty<byte>();
         private uint iotSid;
@@ -254,20 +257,20 @@ namespace V380Decoder.src
                 deviceVersion = version;
                 sessionId = session;
                 authTicket = ticket;
-                // The camera's home media relay is named in EVERY auth response
-                // (observed 2026-10-15: domain=130.94.27.201 with isDomainExists=0,
-                // while dispatch-list relays answer resp463=2002 "not here").
-                // Trust the field whenever it carries a plausible address.
-                if (!string.IsNullOrEmpty(domain) && domain != "0.0.0.0" && domain != "255.255.255.255" &&
-                    (IPAddress.TryParse(domain, out _) || Uri.CheckHostName(domain) != UriHostNameType.Unknown))
-                {
-                    if (mediaRelayOverride != domain)
-                        Console.Error.WriteLine($"[AUTH] media relay override <- {domain} (from auth resp, isDomainExists={isDomainExists})");
-                    mediaRelayOverride = domain;
-                    mediaRelayFailures = 0;
-                }
 
-                Console.Error.WriteLine($"[AUTH] success ticket={authTicket} deviceVersion={deviceVersion}");
+                Console.Error.WriteLine($"[AUTH] success ticket={authTicket} deviceVersion={deviceVersion} (auth relay {CurrentRelay})");
+                // Prefer the relay that issued the ticket for media (361/363/301);
+                // the auth-response `domain` (130.94.27.201, TCP-dead from here)
+                // goes to the END of the candidate list as a last resort.
+                authRelayUsed = CurrentRelay;
+                mediaRelayOverride = CurrentRelay;
+                mediaRelayFailures = 0;
+                if (!string.IsNullOrEmpty(domain) && IPAddress.TryParse(domain, out _) &&
+                    domain != "0.0.0.0" && !relayCandidates.Contains(domain))
+                {
+                    relayCandidates.Add(domain);
+                    Console.Error.WriteLine($"[AUTH] auth-resp domain {domain} appended to relay candidates (last resort)");
+                }
                 authStream.Close(); authClient.Close();
                 return 1;
             }
@@ -325,7 +328,7 @@ namespace V380Decoder.src
 
         void RunModernCloudSession(RtspServer rtsp, CancellationToken ct)
         {
-            Console.Error.WriteLine($"[MODERN] v31 session on relay {CurrentRelay} (control 361 + live 363)");
+            Console.Error.WriteLine($"[MODERN] v31 session on relay {MediaRelay} (control 361 + live 363)");
             try
             {
                 if (!SessionConnect())
@@ -391,18 +394,46 @@ namespace V380Decoder.src
             catch { }
         }
 
+        /// <summary>Connect to the media relay with fallback: MediaRelay (auth relay /
+        /// domain) first; on fast refusal (EHOSTUNREACH etc.) retry the dispatch relay.</summary>
+        TcpClient ConnectMediaRelay(int timeoutSec, out string usedRelay)
+        {
+            foreach (var relay in new[] { MediaRelay, CurrentRelay })
+            {
+                var c = new TcpClient { NoDelay = true, ReceiveBufferSize = 0x8000 };
+                try
+                {
+                    var r = c.BeginConnect(relay, port, null, null);
+                    if (r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(timeoutSec)))
+                    {
+                        c.EndConnect(r);
+                        usedRelay = relay;
+                        return c;
+                    }
+                    c.Close();
+                    Console.Error.WriteLine($"[CONNECT] {relay} timeout");
+                }
+                catch (Exception ex)
+                {
+                    try { c.Close(); } catch { }
+                    Console.Error.WriteLine($"[CONNECT] {relay} failed: {ex.InnerException?.Message ?? ex.Message}");
+                }
+            }
+            usedRelay = null;
+            return null;
+        }
+
         bool SessionConnect()
         {
             firstPongDone.Reset();
-            controlClient = new TcpClient { NoDelay = true, ReceiveBufferSize = 0x8000 };
-            var r = controlClient.BeginConnect(MediaRelay, port, null, null);
-            if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
+            controlClient = ConnectMediaRelay(5, out var relay);
+            if (controlClient == null)
             {
-                Console.Error.WriteLine("[CTRL] connect timeout");
-                controlClient.Close(); controlClient = null;
+                Console.Error.WriteLine("[CTRL] connect failed on all relays");
+                controlStream = null;
                 return false;
             }
-            controlClient.EndConnect(r);
+            Console.Error.WriteLine($"[CTRL] connected via {relay}");
             controlStream = controlClient.GetStream();
 
             var cmd361 = new byte[256];
@@ -472,15 +503,14 @@ namespace V380Decoder.src
             else
                 Console.Error.WriteLine("[LIVE] first pong cycle done, opening live channel");
 
-            liveClient = new TcpClient { NoDelay = true, ReceiveBufferSize = 0x8000 };
-            var r = liveClient.BeginConnect(MediaRelay, port, null, null);
-            if (!r.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
+            liveClient = ConnectMediaRelay(5, out var liveRelay);
+            if (liveClient == null)
             {
-                Console.Error.WriteLine("[LIVE] connect timeout");
-                liveClient.Close(); liveClient = null;
+                Console.Error.WriteLine("[LIVE] connect failed on all relays");
+                liveStream = null;
                 return false;
             }
-            liveClient.EndConnect(r);
+            Console.Error.WriteLine($"[LIVE] live channel via {liveRelay}");
             liveStream = liveClient.GetStream();
 
             var cmd363 = new byte[256];
