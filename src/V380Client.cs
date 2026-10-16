@@ -44,6 +44,8 @@ namespace V380Decoder.src
         /// <summary>The relay that issued the current auth ticket - Windows capture
         /// shows auth+media on the SAME relay works (§9d), tickets may be cluster-scoped.</summary>
         private string authRelayUsed;
+        private List<string> oldDispatchRelays;
+        private DateTime oldDispatchAt;
         // v31 "MQ" key exchange (IotCrypto): shared secret from X25519(seed, pubkC)
         private byte[] iotSeed = Array.Empty<byte>(), iotPub = Array.Empty<byte>(), iotSKey = Array.Empty<byte>();
         private uint iotSid;
@@ -259,12 +261,9 @@ namespace V380Decoder.src
                 authTicket = ticket;
 
                 Console.Error.WriteLine($"[AUTH] success ticket={authTicket} deviceVersion={deviceVersion} (auth relay {CurrentRelay})");
-                // Prefer the relay that issued the ticket for media (361/363/301);
-                // the auth-response `domain` (130.94.27.201, TCP-dead from here)
+                // Relay discovery is now handled by OldDispatch (camera-scoped).
+                // The auth-response `domain` (130.94.27.201, TCP-dead from here)
                 // goes to the END of the candidate list as a last resort.
-                authRelayUsed = CurrentRelay;
-                mediaRelayOverride = CurrentRelay;
-                mediaRelayFailures = 0;
                 if (!string.IsNullOrEmpty(domain) && IPAddress.TryParse(domain, out _) &&
                     domain != "0.0.0.0" && !relayCandidates.Contains(domain))
                 {
@@ -328,6 +327,21 @@ namespace V380Decoder.src
 
         void RunModernCloudSession(RtspServer rtsp, CancellationToken ct)
         {
+            // camera-scoped relay discovery via the old TCP:8000 dispatch —
+            // the encrypted-deviceId query returns the camera's HOME relays,
+            // which the client-geo HTTP dispatch list does not contain.
+            if (oldDispatchRelays == null || (DateTime.Now - oldDispatchAt).TotalMinutes > 5)
+            {
+                var relays = OldDispatch.GetRelays(deviceId, port);
+                oldDispatchRelays = relays;
+                oldDispatchAt = DateTime.Now;
+                if (relays.Count > 0)
+                {
+                    relayCandidates = relays.Concat(relayCandidates.Where(r => !relays.Contains(r))).ToList();
+                    relayIdx = 0;
+                    mediaRelayOverride = null;
+                }
+            }
             Console.Error.WriteLine($"[MODERN] v31 session on relay {MediaRelay} (control 361 + live 363)");
             try
             {
