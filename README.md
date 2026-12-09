@@ -7,7 +7,7 @@ This project is based on reverse engineering of the V380 protocol and is a C#/.N
 ## Current Features
 
 - Audio and video decryption for newer V380 devices
-- LAN and cloud relay support
+- LAN (direct, no cloud) and cloud relay support — see [LAN mode notes](docs/lan-mode.md)
 - RTSP server output
 - ONVIF endpoints for NVR and client integration
 - Web UI for PTZ, light, and image controls

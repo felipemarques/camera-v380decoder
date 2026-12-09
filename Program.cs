@@ -1,4 +1,4 @@
-﻿using V380Decoder.src;
+using V380Decoder.src;
 
 if (args.Length > 0)
 {
@@ -20,6 +20,7 @@ if (args.Length > 0)
     }
 
     int id = ArgParser.GetArg(args, "--id", 0);
+    int channel = ArgParser.GetArg(args, "--channel", 0);
     int port = ArgParser.GetArg(args, "--port", 8800);
     string username = ArgParser.GetArg(args, "--username", "admin");
     string password = ArgParser.GetArg(args, "--password", "");
@@ -69,13 +70,16 @@ if (args.Length > 0)
     int streamQuality = quality.Equals("sd", StringComparison.OrdinalIgnoreCase) ? 0 : 1;
 
     string relayIp = string.Empty;
+    List<string> clientRelayCandidates = new();
     if (sourceStream == SourceStream.Cloud)
     {
-        relayIp = await DispatchRelayServer.GetServerIPAsync(id);
-        if (string.IsNullOrEmpty(relayIp))
+        var relays = await DispatchRelayServer.GetServerIPsAsync(id);
+        if (relays.Count == 0)
         {
             Console.Error.WriteLine("[V380] failed to get relay server");
         }
+        clientRelayCandidates = relays;
+        relayIp = relays.FirstOrDefault(string.Empty);
         Console.Error.WriteLine($"[V380] using relay server {relayIp}");
     }
 
@@ -91,6 +95,9 @@ if (args.Length > 0)
         outputMode,
         streamQuality
     );
+    client.Channel = channel;
+    if (sourceStream == SourceStream.Cloud && clientRelayCandidates.Count > 0)
+        client.SetRelayCandidates(clientRelayCandidates);
 
     RtspServer rtsp = null;
     WebServer webServer = null;
@@ -100,7 +107,7 @@ if (args.Length > 0)
         rtsp.Start();
 
         webServer = new WebServer(httpPort, rtspPort, client, enableApi, enableOnvif);
-        webServer.Start();
+        await webServer.Start();
     }
 
     var cts = new CancellationTokenSource();
@@ -184,6 +191,11 @@ CONNECTION OPTIONS:
   --source <mode>        Source type: 'lan' or 'cloud' (default: lan)
                          lan   - Direct connection to camera IP
                          cloud - Connection via relay server
+
+  --channel <number>     Lens/Channel index for multi-lens cameras (0, 1, 2) (default: 0)
+                         0 - Primary / Wide lens
+                         1 - Secondary / PTZ lens 1
+                         2 - Tertiary / PTZ lens 2
 
 OUTPUT OPTIONS:
   --output <type>        Output type: 'video', 'audio', or 'rtsp' (default: rtsp)
