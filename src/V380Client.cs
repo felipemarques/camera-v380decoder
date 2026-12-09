@@ -987,6 +987,35 @@ namespace V380Decoder.src
             return buf;
         }
 
+        // LAN replies can be preceded by a 6-byte zero ack (captured 2026-12-09:
+        // cmd301 -> 00 00 00 00 00 00 -> resp401). Consume the ack, then read
+        // the expected command response.
+        byte[]? ReceiveLanResponse(int expectedCmd, int totalLen, int timeoutSec)
+        {
+            var hdr = ReceiveExact(streamStream, 4, timeoutSec);
+            if (hdr == null || hdr.Length < 4) return null;
+            uint cmd = ReadUInt32LE(hdr, 0);
+            if (cmd == 0)
+            {
+                var tail = ReceiveExact(streamStream, 2, 1);
+                Console.Error.WriteLine($"[STREAM] lan zero ack tail={tail?.Length ?? 0}");
+                hdr = ReceiveExact(streamStream, 4, timeoutSec);
+                if (hdr == null || hdr.Length < 4) return null;
+                cmd = ReadUInt32LE(hdr, 0);
+            }
+            if (cmd != (uint)expectedCmd)
+            {
+                Console.Error.WriteLine($"[STREAM] lan unexpected cmd={cmd} (expected {expectedCmd})");
+                return null;
+            }
+            var rest = ReceiveExact(streamStream, totalLen - 4, timeoutSec);
+            if (rest == null || rest.Length < totalLen - 4) return null;
+            var full = new byte[totalLen];
+            Array.Copy(hdr, 0, full, 0, 4);
+            Array.Copy(rest, 0, full, 4, rest.Length);
+            return full;
+        }
+
         void RotateRelay()
         {
             if (relayCandidates.Count > 1)
@@ -1015,8 +1044,61 @@ namespace V380Decoder.src
         }
 
 
+        // The Android app opens a separate 377/477 connection before the
+        // 301/401 bulk-login connection (capture 2026-12-09). Without it the
+        // camera answers 301/401 but never starts the media stream.
+        bool LanPrelogin()
+        {
+            var c = new TcpClient { NoDelay = true };
+            try
+            {
+                var ar = c.BeginConnect(MediaRelay, port, null, null);
+                if (!ar.AsyncWaitHandle.WaitOne(TimeSpan.FromSeconds(5)))
+                {
+                    Console.Error.WriteLine("[STREAM] lan prelogin connect timeout");
+                    return false;
+                }
+                c.EndConnect(ar);
+                var s = c.GetStream();
+                var cmd377 = new byte[256];
+                WriteUInt32LE(cmd377, 0, 377);
+                WriteUInt32LE(cmd377, 4, deviceId);
+                WriteUInt32LE(cmd377, 8, authTicket);
+                if (!SendData(s, cmd377))
+                {
+                    Console.Error.WriteLine("[STREAM] lan prelogin send failed");
+                    return false;
+                }
+                var resp = ReceiveExact(s, 16, 6);
+                if (resp == null || resp.Length < 8)
+                {
+                    Console.Error.WriteLine("[STREAM] lan prelogin receive failed");
+                    return false;
+                }
+                uint cmd = ReadUInt32LE(resp, 0);
+                int result = (int)ReadUInt32LE(resp, 4);
+                Console.Error.WriteLine($"[STREAM] lan prelogin cmd={cmd} result={result}");
+                return cmd == 477 && result == 1001;
+            }
+            catch (Exception ex)
+            {
+                Console.Error.WriteLine($"[STREAM] lan prelogin error: {ex.Message}");
+                return false;
+            }
+            finally
+            {
+                try { c.Close(); } catch { }
+            }
+        }
+
         public bool StreamLogin()
         {
+            if (source == SourceStream.Lan && !LanPrelogin())
+            {
+                Console.Error.WriteLine("[STREAM] lan prelogin failed");
+                return false;
+            }
+
             streamClient = new TcpClient
             {
                 NoDelay = true,
@@ -1040,8 +1122,9 @@ namespace V380Decoder.src
                 WriteUInt32LE(cmd301, 8, 0); //unknown1 
                 WriteUInt16LE(cmd301, 12, 20); //unknown2 
                 WriteUInt32LE(cmd301, 14, authTicket); //auth ticket
-                WriteUInt32LE(cmd301, 22, 4097); //audio 4096=off, 4097=on
+                WriteUInt32LE(cmd301, 22, 4096); //audio 4096=off (app's SD capture)
                 WriteUInt32LE(cmd301, 26, (uint)streamQuality);    //quality  0=SD, 1=HD
+                cmd301[30] = 1; cmd301[31] = 1; cmd301[32] = 1; // app flags (capture 2026-12-09)
             }
             else
             {
@@ -1071,7 +1154,9 @@ namespace V380Decoder.src
             // App reads resp401 as exactly 32 bytes (16 header + 16 zero pad),
             // then a 12-byte "go" message before frames start. The old 412-byte
             // read swallowed the stream start into the header buffer.
-            var resp401 = ReceiveExact(streamStream, 32, 6);
+            var resp401 = source == SourceStream.Lan
+                ? ReceiveLanResponse(401, 32, 6)
+                : ReceiveExact(streamStream, 32, 6);
 
             if (resp401 == null || resp401.Length < 8)
             {
@@ -1090,8 +1175,15 @@ namespace V380Decoder.src
             int reasonCode = resp401.Length >= 16 ? (int)ReadUInt32LE(resp401, 12) : 0;
 
             // 12-byte stream-start message: 1f 00 05 d0 02 14 00 10 01 00 00 00
-            var go = ReceiveExact(streamStream, 12, 6);
-            Console.Error.WriteLine($"[STREAM] go message: {(go == null ? "none" : BitConverter.ToString(go))}");
+            // LAN has no separate go message; the app sends cmd303 immediately
+            // after resp401. Waiting here makes the camera drop the session.
+            string goText = "skipped(lan)";
+            if (source != SourceStream.Lan)
+            {
+                var go = ReceiveExact(streamStream, 12, 6);
+                goText = go == null ? "none" : BitConverter.ToString(go);
+            }
+            Console.Error.WriteLine($"[STREAM] go message: {goText}");
 
             LogUtils.debug($"[STREAM] login raw hex: {BitConverter.ToString(resp401, 0, Math.Min(resp401.Length, 32))}");
             LogUtils.debug($"[STREAM] login relayStatus={relayStatus} (0x{relayStatus:X8}), deviceStatus={deviceStatus} (0x{deviceStatus:X8}), reasonCode={reasonCode}");
@@ -1150,19 +1242,18 @@ namespace V380Decoder.src
         public bool StartStream()
         {
             Console.Error.WriteLine($"[STREAM] starting stream (token=0x{lastStreamToken:X4}, echoRelayStatus={lastRelayStatus})...");
-            var cmd303 = new byte[16];
+            // The Android LAN capture sends a full 256-byte cmd303 buffer,
+            // not the 16-byte cloud frame.
+            var cmd303 = source == SourceStream.Lan ? new byte[256] : new byte[16];
             WriteUInt32LE(cmd303, 0, 303);
-            if (source == SourceStream.Cloud)
-            {
-                // App sends a 16-byte cmd303 with token 0x3001 (capture 2026-10-14),
-                // not an echo of resp401[4]
-                WriteUInt32LE(cmd303, 4, 0x3001);
-            }
-            else
-            {
-                WriteUInt16LE(cmd303, 4, lastStreamToken);
-            }
-            return SendData(streamStream, cmd303);
+            // Both the cloud and LAN app captures use the 0x3001 stream-start
+            // token, not the resp401[4] echo.
+            WriteUInt32LE(cmd303, 4, 0x3001);
+            if (!SendData(streamStream, cmd303)) return false;
+            // LAN: the camera starts sending frame headers immediately after
+            // cmd303. Do not consume an "ack" here - the first 6 bytes would
+            // be the first frame header and would desync the frame parser.
+            return true;
         }
 
         public void ReceiveFrames(OutputMode mode, RtspServer rtsp, CancellationToken ct)
@@ -1274,6 +1365,17 @@ namespace V380Decoder.src
                     byte[] full = frameFrags.ToArray();
                     frameFrags.Clear();
                     assemblingFrame = false;
+
+                    if (source == SourceStream.Lan && full.Length > 16 &&
+                        (frameStartType == 0x00 || frameStartType == 0x01))
+                    {
+                        // LAN video payload starts with a 16-byte media header;
+                        // the app strips it before media_data_decrypt. Without
+                        // this, the 64/80-byte AES pattern is misaligned.
+                        var stripped = new byte[full.Length - 16];
+                        Array.Copy(full, 16, stripped, 0, stripped.Length);
+                        full = stripped;
+                    }
 
                     if (!HandleAsMediaFrame(frameStartType, full, needDecrypt, mode, rtsp, stdout))
                     {
